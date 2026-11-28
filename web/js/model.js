@@ -299,6 +299,7 @@ export function normalizeProject(raw) {
     category: entry.category || project.categories[0]?.id || '',
     data: { ...newEntry('', '').data, ...(entry.data || {}) },
     ...(entry.extra && typeof entry.extra === 'object' ? { extra: entry.extra } : {}),
+    ...(Array.isArray(entry.order) ? { order: entry.order } : {}),
     pages: Array.isArray(entry.pages)
       ? entry.pages.map((p) => ({
         id: p.id || uid('page'),
@@ -306,6 +307,7 @@ export function normalizeProject(raw) {
         data: p.data || {},
         ...(p.rawType ? { rawType: p.rawType } : {}),
         ...(p.extra && typeof p.extra === 'object' ? { extra: p.extra } : {}),
+        ...(Array.isArray(p.order) ? { order: p.order } : {}),
       }))
       : [],
   }));
@@ -313,6 +315,7 @@ export function normalizeProject(raw) {
     id: category.id || uid('category'),
     data: { ...newCategory('').data, ...(category.data || {}) },
     ...(category.extra && typeof category.extra === 'object' ? { extra: category.extra } : {}),
+    ...(Array.isArray(category.order) ? { order: category.order } : {}),
   }));
   project.schemaVersion = SCHEMA_VERSION;
   return project;

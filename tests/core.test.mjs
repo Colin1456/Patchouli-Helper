@@ -444,3 +444,35 @@ test('模板页与未建模字段：原样保留，不丢 recipe_id', () => {
   assert.equal(pages[1].offset, 0.125);
   assert.ok(!('scale' in pages[1]) && !('default_rotation' in pages[1]), '等于默认值的字段不写进 jar');
 });
+
+test('往返导出：没改的文件字节完全一致（换行风格、key 顺序、结尾换行都照原样）', () => {
+  // 故意做成「CRLF + key 顺序和我们的字段顺序不同 + 结尾没有换行」这种真实模组写法
+  const bookRaw = '{\r\n  "landing_text": "hi",\r\n  "name": "T",\r\n  "use_resource_pack": true\r\n}';
+  const categoryRaw = '{\r\n  "icon": "minecraft:book",\r\n  "name": "B",\r\n  "sortnum": 1,\r\n  "description": "d"\r\n}';
+  const entryRaw = [
+    '{',
+    '  "pages": [',
+    '    {',
+    '      "text": "hello",',
+    '      "type": "patchouli:text",',
+    '      "title": "T1"',
+    '    }',
+    '  ],',
+    '  "category": "tmod:basics",',
+    '  "icon": "minecraft:paper",',
+    '  "name": "A"',
+    '}',
+  ].join('\r\n');
+  const files = [
+    { path: 'data/tmod/patchouli_books/guide/book.json', data: bookRaw },
+    { path: 'assets/tmod/patchouli_books/guide/en_us/categories/basics.json', data: categoryRaw },
+    { path: 'assets/tmod/patchouli_books/guide/en_us/entries/a.json', data: entryRaw },
+  ];
+  const { project } = importBookFiles(files);
+  const plan = buildExport(project, { mode: 'mod' });
+  const out = (suffix) => plan.files.find((f) => f.path.endsWith(suffix)).data;
+  assert.equal(out('data/tmod/patchouli_books/guide/book.json'), bookRaw, 'book.json 字节一致');
+  assert.equal(out('en_us/categories/basics.json'), categoryRaw, '分类字节一致');
+  assert.equal(out('en_us/entries/a.json'), entryRaw, '条目字节一致（key 顺序 + 页内顺序）');
+  assert.ok(!out('en_us/entries/a.json').endsWith('\n'), '没多出结尾换行');
+});

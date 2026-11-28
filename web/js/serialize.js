@@ -120,7 +120,7 @@ function serializePage(project, entry, page, pageIndex, lang, ctx) {
     if (out.multiblock_id && out.multiblock) delete out.multiblock_id;
     if (!out.multiblock_id && !out.multiblock) delete out.multiblock;
   }
-  return out;
+  return reorder(out, page.order);
 }
 
 /* --------------------------------------------------------------- category */
@@ -155,7 +155,7 @@ export function serializeCategory(project, category, lang, ctx = {}) {
     const value = clean(category.data?.[field.key]);
     if (value) out[jsonKey] = value;
   }
-  return out;
+  return reorder(out, category.order);
 }
 
 /** 除 i18n 文本字段外，这一页是否还有自己的内容（物品、配方、实体……）。 */
@@ -232,7 +232,7 @@ export function serializeEntry(project, entry, lang, ctx = {}) {
     pages.push(serializePage(project, entry, page, index, lang, ctx));
   });
   out.pages = pages;
-  return out;
+  return reorder(out, entry.order);
 }
 
 /* ------------------------------------------------------------------- book */
@@ -292,8 +292,9 @@ export function serializeBook(project, lang, { i18nKeys = false } = {}) {
   // Patchouli refuses to load a book from data/ without this flag.
   out.use_resource_pack = true;
   if (i18nKeys) out.i18n = true;
-  if (!out.version) out.version = '0';
-  return out;
+  // 新工程补个 version；从模组导入的书照原样，别凭空多一个字段
+  if (!out.version && !project.bookJsonKeys) out.version = '0';
+  return reorder(out, project.bookOrder);
 }
 
 /* -------------------------------------------------------- lang key support */
@@ -378,7 +379,11 @@ export function serializeContent(project, { langs = null } = {}) {
       if (!isFallback && !categoryHasText(category, lang)) continue;
       files.push({
         path: pathJoin(bookRoot, lang, categoryFileName(category)),
-        data: JSON.stringify(serializeCategory(project, category, lang, ctx), null, 2) + '\n',
+        data: jsonText(
+          project,
+          serializeCategory(project, category, lang, ctx),
+          pathJoin(bookRoot, lang, categoryFileName(category)),
+        ),
       });
       emitted += 1;
     }
@@ -386,7 +391,11 @@ export function serializeContent(project, { langs = null } = {}) {
       if (!isFallback && !entryHasText(entry, lang)) continue;
       files.push({
         path: pathJoin(bookRoot, lang, entryFileName(entry)),
-        data: JSON.stringify(serializeEntry(project, entry, lang, ctx), null, 2) + '\n',
+        data: jsonText(
+          project,
+          serializeEntry(project, entry, lang, ctx),
+          pathJoin(bookRoot, lang, entryFileName(entry)),
+        ),
       });
       emitted += 1;
     }
@@ -400,7 +409,7 @@ export function serializeContent(project, { langs = null } = {}) {
       if (!hasContent) continue;
       files.push({
         path: `assets/${project.modid}/lang/${lang}.json`,
-        data: JSON.stringify(langFile, null, 2) + '\n',
+        data: jsonText(project, langFile, `assets/${project.modid}/lang/${lang}.json`),
       });
     }
   }
@@ -415,6 +424,28 @@ export function serializeContent(project, { langs = null } = {}) {
   }
 
   return { files, skippedLangs };
+}
+
+/** 按原文件的 key 顺序重排，让我们生成的字段顺序和原文件一致。 */
+function reorder(out, order) {
+  if (!Array.isArray(order) || !order.length) return out;
+  const result = {};
+  for (const key of order) if (Object.prototype.hasOwnProperty.call(out, key)) result[key] = out[key];
+  for (const key of Object.keys(out)) if (!(key in result)) result[key] = out[key];
+  return result;
+}
+
+/**
+ * 按工程记住的格式把 JSON 序列化成文本：换行风格跟原书一致，
+ * 原书末尾没有换行就也不加（新建工程默认不加）。
+ */
+function jsonText(project, value, path = null) {
+  const style = (path && project?.jsonStyles?.[path]) || project?.jsonStyle || null;
+  const eol = style?.eol === '\r\n' ? '\r\n' : '\n';
+  let text = JSON.stringify(value, null, 2);
+  if (eol !== '\n') text = text.replace(/\n/g, eol);
+  if (style && typeof style.tail === 'string') return text + style.tail;
+  return style?.finalNewline ? text + eol : text;
 }
 
 export const bookJsonPath = (project) => `data/${project.modid}/patchouli_books/${project.bookId}/book.json`;
@@ -440,7 +471,7 @@ export function buildExport(project, { mode = 'resourcepack', langs = null } = {
   const i18nKeys = project.localization === 'keys' || Boolean(project.book?.i18n);
   const lang = project.primaryLanguage || FALLBACK_LANG;
   const { files: contentFiles, skippedLangs } = serializeContent(project, { langs });
-  const bookJson = JSON.stringify(serializeBook(project, lang, { i18nKeys }), null, 2) + '\n';
+  const bookJson = jsonText(project, serializeBook(project, lang, { i18nKeys }), bookJsonPath(project));
   const description = `${project.meta?.name || project.bookId} (${profile.mc} Patchouli)`;
 
   if (mode === 'mod') {

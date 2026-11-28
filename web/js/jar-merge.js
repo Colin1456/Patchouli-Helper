@@ -81,13 +81,28 @@ function mergeLangJson(existingText, incomingText, ownPrefixes, label, warnings)
     return existingText;
   }
 
+  // 原位替换：原本就有的 key 保持原来位置和顺序，只有新增的 key 追加到末尾
   const merged = {};
   for (const [key, value] of Object.entries(existing)) {
-    if (ownPrefixes.some((prefix) => key.startsWith(prefix))) continue;
+    const own = ownPrefixes.some((prefix) => key.startsWith(prefix));
+    if (own) {
+      if (key in incoming) merged[key] = incoming[key];
+      continue;
+    }
     merged[key] = value;
   }
-  Object.assign(merged, incoming);
-  return JSON.stringify(merged, null, 2) + '\n';
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!(key in merged)) merged[key] = value;
+  }
+
+  // 换行风格跟原文件一致（有的模组 lang 文件结尾是 CRLF），别凭空多出 / 改掉换行
+  const crlf = (existingText.match(/\r\n/g) || []).length;
+  const lf = (existingText.match(/\n/g) || []).length;
+  const eol = crlf > (lf - crlf) ? '\r\n' : '\n';
+  const tail = (existingText.match(/[\r\n]+$/) || [''])[0];
+  let text = JSON.stringify(merged, null, 2);
+  if (eol !== '\n') text = text.replace(/\n/g, eol);
+  return text + tail;
 }
 
 /**

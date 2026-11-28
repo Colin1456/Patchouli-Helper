@@ -92,6 +92,22 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
 
   const bookRoot = book.root.endsWith('/') ? book.root : `${book.root}/`;
 
+  // 每个 json 文件自己的换行风格（CRLF/LF）和结尾有没有换行。
+  // 同一个模组里两种写法混着很常见，所以要逐个文件记，导出时照原样写回去。
+  const jsonStyles = {};
+  const styleOf = (text) => {
+    const crlf = (text.match(/\r\n/g) || []).length;
+    const lf = (text.match(/\n/g) || []).length;
+    const tail = (text.match(/[\r\n]+$/) || [''])[0];
+    return { eol: crlf > (lf - crlf) ? '\r\n' : '\n', tail, finalNewline: Boolean(tail) };
+  };
+  for (const file of files) {
+    const path = file.path.replace(/\\/g, '/');
+    if (!/\.json$/i.test(path) || typeof file.data !== 'string') continue;
+    if (!path.includes(`patchouli_books/${book.bookId}/`) && !new RegExp(`^assets/${book.modid}/lang/[^/]+\\.json$`).test(path)) continue;
+    jsonStyles[path] = styleOf(file.data);
+  }
+
   // i18n（lang key）模式的书：正文里存的是 lang key，真文本在 assets/<modid>/lang/<lang>.json。
   // 不解析回来，编辑器里看到的会是一串 key，导出时还会把 key 当正文写回去，书就废了。
   const langTables = new Map();
@@ -132,6 +148,16 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
     if (typeof bookJson.name === 'string') project.book.name = { [project.primaryLanguage]: bookJson.name };
     if (typeof bookJson.landing_text === 'string') project.book.landingText = { [project.primaryLanguage]: bookJson.landing_text };
     project.bookJsonKeys = Object.keys(bookJson);
+    project.bookOrder = Object.keys(bookJson);
+    // 兜底风格：取原书文件里最常见的写法（逐文件风格见 project.jsonStyles）
+    const tally = new Map();
+    for (const style of Object.values(jsonStyles)) {
+      const key = `${style.eol}|${style.finalNewline}`;
+      tally.set(key, (tally.get(key) || 0) + 1);
+    }
+    const top = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]?.split('|');
+    project.jsonStyle = top ? { eol: top[0], finalNewline: top[1] === 'true' } : { eol: '\n', finalNewline: false };
+    project.jsonStyles = jsonStyles;
     project.bookExtra = unknownFields(project.book, bookJson, [...BOOK_FIELDS.identity, ...BOOK_FIELDS.appearance, ...BOOK_FIELDS.behaviour]);
     if (Array.isArray(Object.entries(bookJson.macros || {}))) {
       project.macros = Object.entries(bookJson.macros || {}).map(([key, value]) => ({ key, value: String(value) }));
@@ -168,6 +194,7 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
         categoryMap.set(idPath, category);
       }
       applyFields(categoryMap.get(idPath).data, data, CATEGORY_FIELDS, lang);
+      if (lang === project.primaryLanguage) categoryMap.get(idPath).order = Object.keys(data);
       if (lang === project.primaryLanguage) {
         const extra = unknownFields(categoryMap.get(idPath).data, data, CATEGORY_FIELDS);
         if (Object.keys(extra).length) categoryMap.get(idPath).extra = extra;
@@ -181,6 +208,7 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
       }
       const entry = entryMap.get(idPath);
       applyFields(entry.data, data, ENTRY_FIELDS, lang);
+      if (lang === project.primaryLanguage) entry.order = Object.keys(data);
       if (lang === project.primaryLanguage) {
         const extra = unknownFields(entry.data, data, ENTRY_FIELDS);
         if (Object.keys(extra).length) entry.extra = extra;
@@ -292,6 +320,8 @@ function importPage(rawPage, lang, warnings) {
   const page = newPage(type, {});
   // 原书可能写成无命名空间的 'spotlight'（Patchouli 会自动补 patchouli:），导出时照原样写回
   if (typeof rawPage.type === 'string' && rawPage.type !== type) page.rawType = rawPage.type;
+  // 记住原文件的 key 顺序，导出时照同样顺序写，方便和原文件直接 diff
+  page.order = Object.keys(rawPage);
   const fields = pageFieldsOf(type);
   for (const field of fields) {
     const jsonKey = field.json || field.key;
