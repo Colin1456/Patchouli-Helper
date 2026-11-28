@@ -484,6 +484,58 @@ check(
   JSON.stringify(multiLang),
 );
 
+// 导回 jar：在页面里造一个模组 jar，改一页后合并导出，无关字节必须一字不差
+const jarMerge = await evaluate(`(async () => {
+  const helper = window.__PATCHOULI_HELPER__;
+  const cls = new Uint8Array([0xca, 0xfe, 0xba, 0xbe, 7, 7, 7]);
+  const jar = await helper.buildZip([
+    { path: 'META-INF/mods.toml', data: 'modLoader="javafml"' },
+    { path: 'com/ex/Foo.class', data: cls },
+    { path: 'data/jm/patchouli_books/guide/book.json', data: JSON.stringify({ name: 'Jar Book', use_resource_pack: true }) },
+    { path: 'assets/jm/patchouli_books/guide/en_us/categories/basics.json', data: JSON.stringify({ name: 'Basics', description: 'd', icon: 'minecraft:book' }) },
+    { path: 'assets/jm/patchouli_books/guide/en_us/entries/intro.json', data: JSON.stringify({ name: 'Intro', icon: 'minecraft:paper', category: 'jm:basics', pages: [{ type: 'patchouli:text', text: 'hello jar' }] }) },
+    { path: 'assets/jm/patchouli_books/guide/templates/tpl.json', data: JSON.stringify({ name: 'tpl' }) },
+  ]);
+  const files = [
+    { path: 'data/jm/patchouli_books/guide/book.json', data: JSON.stringify({ name: 'Jar Book', use_resource_pack: true }) },
+    { path: 'assets/jm/patchouli_books/guide/en_us/categories/basics.json', data: JSON.stringify({ name: 'Basics', description: 'd', icon: 'minecraft:book' }) },
+    { path: 'assets/jm/patchouli_books/guide/en_us/entries/intro.json', data: JSON.stringify({ name: 'Intro', icon: 'minecraft:paper', category: 'jm:basics', pages: [{ type: 'patchouli:text', text: 'hello jar' }] }) },
+  ];
+  const { project } = helper.importBookFiles(files);
+  project.entries[0].pages[0].data.text = { en_us: 'edited in browser' };
+  const generated = helper.buildExport(project, { mode: 'mod' }).files;
+  const res = await helper.buildPatchedJar({ sourceBytes: jar, sourceName: 'ex-1.0.jar', project, generatedFiles: generated });
+  const out = await helper.zipReader.readZip(res.bytes);
+  const dec = new TextDecoder();
+  const entry = JSON.parse(dec.decode(out.get('assets/jm/patchouli_books/guide/en_us/entries/intro.json')));
+  const menuItems = [...document.querySelectorAll('#export-menu button')].map((b) => b.dataset.action);
+  const hint = document.getElementById('jar-source-hint')?.textContent || '';
+  return {
+    fileName: res.fileName,
+    kept: res.stats.kept,
+    clsSame: JSON.stringify([...out.get('com/ex/Foo.class')]) === JSON.stringify([...cls]),
+    hasTemplate: out.has('assets/jm/patchouli_books/guide/templates/tpl.json'),
+    edited: entry.pages[0].text,
+    menuItems,
+    hint,
+    size: res.bytes.length,
+  };
+})()`);
+check(
+  '导回 jar：无关内容字节原样保留、改动生效',
+  jarMerge.fileName === 'ex-1.0-patched.jar' &&
+    jarMerge.clsSame === true &&
+    jarMerge.hasTemplate === true &&
+    jarMerge.edited === 'edited in browser' &&
+    jarMerge.kept >= 3,
+  JSON.stringify(jarMerge),
+);
+check(
+  '导出菜单有「导回 jar」入口与关联提示',
+  Array.isArray(jarMerge.menuItems) && jarMerge.menuItems.includes('export-jar') && /jar/.test(jarMerge.hint),
+  JSON.stringify({ items: jarMerge.menuItems, hint: jarMerge.hint }),
+);
+
 // 翻译完成度：全译的书必须是 100%（用户会说「我中文明明全做了」），
 // 缺一条时要能点出「未翻译清单」，且编辑框不能把 en_us 冒充成译文。
 const coverageCheck = await evaluate(`(async () => {

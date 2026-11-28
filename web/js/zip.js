@@ -77,7 +77,8 @@ async function deflateRaw(bytes) {
 
 /**
  * Builds a zip archive.
- * @param {{path: string, data: string|Uint8Array}[]} entries paths use forward slashes.
+ * @param {{path: string, data?: string|Uint8Array, payload?: Uint8Array, method?: number, crc?: number, size?: number, time?: number, date?: number}[]} entries
+ *   paths use forward slashes；带 payload 的条目按「已压缩字节原样写入」，不再重新压缩。
  * @returns {Promise<Uint8Array>}
  */
 export async function buildZip(entries, { date = new Date() } = {}) {
@@ -90,24 +91,45 @@ export async function buildZip(entries, { date = new Date() } = {}) {
   for (const entry of entries) {
     const name = entry.path.replace(/\\/g, '/').replace(/^\/+/, '');
     if (!name || name.endsWith('/')) continue;
-    const raw = typeof entry.data === 'string' ? utf8(entry.data) : entry.data;
-    const crc = crc32(raw);
-    const deflated = raw.length > 64 ? await deflateRaw(raw) : null;
-    const useDeflate = deflated && deflated.length < raw.length;
-    const payload = useDeflate ? deflated : raw;
-    const method = useDeflate ? 8 : 0;
     const nameBytes = utf8(name);
+
+    // 「原样搬运」模式：payload 已经是压缩好的字节（合并 jar 时用），
+    // 直接沿用它自己的 method / crc / 大小 / 时间戳，保证字节级不变。
+    const verbatim = entry.payload instanceof Uint8Array;
+    let payload;
+    let method;
+    let crc;
+    let rawSize;
+    let time_ = time;
+    let dosDate_ = dosDate;
+
+    if (verbatim) {
+      payload = entry.payload;
+      method = entry.method === 8 ? 8 : 0;
+      crc = entry.crc >>> 0;
+      rawSize = entry.size;
+      if (typeof entry.time === 'number') time_ = entry.time;
+      if (typeof entry.date === 'number') dosDate_ = entry.date;
+    } else {
+      const raw = typeof entry.data === 'string' ? utf8(entry.data) : entry.data;
+      crc = crc32(raw);
+      const deflated = raw.length > 64 ? await deflateRaw(raw) : null;
+      const useDeflate = deflated && deflated.length < raw.length;
+      payload = useDeflate ? deflated : raw;
+      method = useDeflate ? 8 : 0;
+      rawSize = raw.length;
+    }
 
     const headerStart = local.len;
     local.u32(0x04034b50);
     local.u16(20); // version needed
     local.u16(0x0800); // UTF-8 flag
     local.u16(method);
-    local.u16(time);
-    local.u16(dosDate);
+    local.u16(time_);
+    local.u16(dosDate_);
     local.u32(crc);
     local.u32(payload.length);
-    local.u32(raw.length);
+    local.u32(rawSize);
     local.u16(nameBytes.length);
     local.u16(0);
     local.bytes(nameBytes);
@@ -118,11 +140,11 @@ export async function buildZip(entries, { date = new Date() } = {}) {
     central.u16(20); // version needed
     central.u16(0x0800);
     central.u16(method);
-    central.u16(time);
-    central.u16(dosDate);
+    central.u16(time_);
+    central.u16(dosDate_);
     central.u32(crc);
     central.u32(payload.length);
-    central.u32(raw.length);
+    central.u32(rawSize);
     central.u16(nameBytes.length);
     central.u16(0); // extra len
     central.u16(0); // comment len

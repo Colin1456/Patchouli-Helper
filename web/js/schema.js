@@ -200,6 +200,12 @@ export const BOOK_FIELDS = {
       placeholder: 'mymod:textures/gui/book_custom.png',
     }),
     f('model', 'string', '物品模型 model', { json: 'model', width: 'half', placeholder: 'mymod:guide_book' }),
+    f('customBookItem', 'string', '自定义书本物品 custom_book_item', {
+      json: 'custom_book_item',
+      width: 'half',
+      placeholder: 'mymod:guide_book',
+      help: '用自己模组的物品当书；和 model 一起决定书长什么样',
+    }),
     f('fillerTexture', 'string', '空白页贴图 filler_texture', { json: 'filler_texture', width: 'half' }),
     f('craftingTexture', 'string', '合成页贴图 crafting_texture', { json: 'crafting_texture', width: 'half' }),
     f('indexIcon', 'string', '索引图标 index_icon', { json: 'index_icon', width: 'half' }),

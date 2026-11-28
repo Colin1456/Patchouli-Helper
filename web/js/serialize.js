@@ -9,8 +9,10 @@
 // produces two archives: <name>-resourcepack.zip and <name>-datapack.zip.
 
 import { getProfile } from './profiles.js';
-import { getText, bookResourceId } from './model.js';
+import { getText, bookResourceId, createBook, textHasContent } from './model.js';
 import { ALL_BOOK_FIELDS, CATEGORY_FIELDS, ENTRY_FIELDS, pageFieldsOf, PAGE_TYPES } from './schema.js';
+
+const BOOK_PRISTINE = createBook();
 
 const FALLBACK_LANG = 'en_us';
 
@@ -30,13 +32,37 @@ const langKeyBase = (project) => `${project.modid}.patchouli.${project.bookId}`;
 export const bookNameKey = (project) => `item.${bookResourceId(project)}.name`;
 export const bookLandingKey = (project) => `item.${bookResourceId(project)}.landing`;
 
+/**
+ * 从 jar 导入的书会带来它自己的 lang key（如 patchouli.<modid>.book.entries.a.name）。
+ * 这里优先沿用原 key，避免导回 jar 时整本 lang 命名空间被改名。
+ */
+export function langKeyFor(project, slotId, fallbackKey) {
+  const custom = project?.langKeys?.[slotId];
+  return typeof custom === 'string' && custom.trim() ? custom : fallbackKey;
+}
+
+/** holder -> { field -> key }，让各序列化函数拿到「这本书真正使用的 key」。 */
+function keyIndexOf(project) {
+  const map = new WeakMap();
+  for (const slot of langKeySlots(project)) {
+    const bucket = map.get(slot.holder) || {};
+    bucket[slot.field] = slot.key;
+    map.set(slot.holder, bucket);
+  }
+  return map;
+}
+
+const pickKey = (keys, holder, field, fallback) => (keys && keys.get(holder)?.[field]) || fallback;
+
 export const categoryFileName = (category) => `categories/${sanitizeIdPath(category.id)}.json`;
 export const entryFileName = (entry) => `entries/${sanitizeIdPath(entry.id)}.json`;
 
 /* ------------------------------------------------------------------ pages */
 
 function serializePage(project, entry, page, pageIndex, lang, ctx) {
-  const out = { type: page.type };
+  const out = { type: page.rawType || page.type };
+  // 导入时原样收下的未识别字段（模板页字段等）先铺一遍，下面已建模的字段再覆盖
+  if (page.extra && typeof page.extra === 'object') Object.assign(out, page.extra);
   const data = page.data || {};
   const keyPrefix = `${langKeyBase(project)}.entry.${entry.id}.page${pageIndex + 1}`;
 
@@ -44,7 +70,8 @@ function serializePage(project, entry, page, pageIndex, lang, ctx) {
     const jsonKey = field.json || field.key;
     if (field.i18n) {
       if (ctx.i18nKeys) {
-        out[jsonKey] = `${keyPrefix}.${jsonKey}`;
+        if (!textHasContent(data[field.key]) && !field.required) continue;
+        out[jsonKey] = pickKey(ctx.keys, data, field.key, `${keyPrefix}.${jsonKey}`);
         continue;
       }
       const value = getText(data, field.key, lang);
@@ -62,12 +89,12 @@ function serializePage(project, entry, page, pageIndex, lang, ctx) {
     }
     if (field.type === 'int' || field.type === 'float') {
       const raw = data[field.key];
-      if (raw === undefined || raw === null || raw === '') {
-        if (field.default !== undefined && Number(field.default) !== 0) out[jsonKey] = field.default;
-        continue;
-      }
+      if (raw === undefined || raw === null || raw === '') continue;
       const num = Number(raw);
-      if (Number.isFinite(num) && num !== 0) out[jsonKey] = field.type === 'int' ? Math.round(num) : num;
+      if (!Number.isFinite(num)) continue;
+      // 与页型默认值相同就不写：Patchouli 缺省时本来就用这个值，写出来只是往 jar 里加噪音
+      if (num === Number(field.default ?? 0)) continue;
+      out[jsonKey] = field.type === 'int' ? Math.round(num) : num;
       continue;
     }
     if (field.type === 'stringlist' || field.type === 'entrylist') {
@@ -99,13 +126,15 @@ function serializePage(project, entry, page, pageIndex, lang, ctx) {
 /* --------------------------------------------------------------- category */
 
 export function serializeCategory(project, category, lang, ctx = {}) {
-  const out = {};
+  // 我们没建模的字段（导入时收在 extra 里）先铺一遍，后面已知字段再覆盖
+  const out = { ...(category.extra || {}) };
   const keyBase = `${langKeyBase(project)}.category.${category.id}`;
   for (const field of CATEGORY_FIELDS) {
     const jsonKey = field.json;
     if (field.i18n) {
       if (ctx.i18nKeys) {
-        out[jsonKey] = `${keyBase}.${jsonKey}`;
+        if (!textHasContent(category.data?.[field.key]) && !field.required) continue;
+        out[jsonKey] = pickKey(ctx.keys, category.data, field.key, `${keyBase}.${jsonKey}`);
         continue;
       }
       const value = getText(category.data, field.key, lang);
@@ -118,8 +147,9 @@ export function serializeCategory(project, category, lang, ctx = {}) {
       continue;
     }
     if (field.type === 'int') {
-      const num = Number(category.data?.[field.key] ?? 0);
-      if (Number.isFinite(num) && num !== 0) out[jsonKey] = Math.round(num);
+      const raw = category.data?.[field.key];
+      if (raw === '' || raw === undefined || raw === null || !Number.isFinite(Number(raw))) continue;
+      out[jsonKey] = Math.round(Number(raw));
       continue;
     }
     const value = clean(category.data?.[field.key]);
@@ -128,17 +158,49 @@ export function serializeCategory(project, category, lang, ctx = {}) {
   return out;
 }
 
+/** 除 i18n 文本字段外，这一页是否还有自己的内容（物品、配方、实体……）。 */
+function pageHasPayload(page) {
+  for (const field of pageFieldsOf(page.type)) {
+    if (field.i18n) continue;
+    const value = page.data?.[field.key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && !value.trim()) continue;
+    if (typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length) continue;
+    if (Array.isArray(value) && !value.length) continue;
+    return true;
+  }
+  return Boolean(page.extra && Object.keys(page.extra).length);
+}
+
+/** 这一页在给定语言里有没有正文（只看各语言自己的文本，不看回退）。 */
+function pageHasText(page, langs) {
+  for (const field of pageFieldsOf(page.type)) {
+    if (!field.i18n) continue;
+    const raw = page.data?.[field.key];
+    if (typeof raw === 'string') {
+      if (raw.trim()) return true;
+      continue;
+    }
+    if (raw && langs.some((code) => String(raw[code] ?? '').trim())) return true;
+  }
+  return false;
+}
+
 /* ------------------------------------------------------------------ entry */
 
 export function serializeEntry(project, entry, lang, ctx = {}) {
-  const out = {};
+  const out = { ...(entry.extra || {}) };
   const keyBase = `${langKeyBase(project)}.entry.${entry.id}`;
-  out.name = ctx.i18nKeys ? `${keyBase}.name` : getText(entry.data, 'name', lang);
+  out.name = ctx.i18nKeys
+    ? pickKey(ctx.keys, entry.data, 'name', `${keyBase}.name`)
+    : getText(entry.data, 'name', lang);
   out.icon = clean(entry.data?.icon) || 'minecraft:paper';
   const categoryId = entry.category || '';
   out.category = String(categoryId).includes(':') ? categoryId : `${project.modid}:${categoryId}`;
-  const sortnum = Number(entry.data?.sortnum ?? 0);
-  if (Number.isFinite(sortnum) && sortnum !== 0) out.sortnum = Math.round(sortnum);
+  const rawSortnum = entry.data?.sortnum;
+  if (rawSortnum !== '' && rawSortnum !== undefined && rawSortnum !== null && Number.isFinite(Number(rawSortnum))) {
+    out.sortnum = Math.round(Number(rawSortnum));
+  }
 
   for (const field of ENTRY_FIELDS) {
     if (field.key === 'name' || field.key === 'icon' || field.key === 'sortnum') continue;
@@ -161,7 +223,15 @@ export function serializeEntry(project, entry, lang, ctx = {}) {
     out.extra_recipe_mappings = mappings;
   }
 
-  out.pages = (entry.pages || []).map((page, index) => serializePage(project, entry, page, index, lang, ctx));
+  // 各语言的页面数量可能本来就不一样（中文 4 页、英文 1 页），
+  // 这一语言既没正文又没别的内容的页就别写出去，免得导出后凭空多出空白页。
+  const textLangs = ctx.i18nKeys ? project.languages || [] : [lang];
+  const pages = [];
+  (entry.pages || []).forEach((page, index) => {
+    if (!pageHasPayload(page) && !pageHasText(page, textLangs)) return;
+    pages.push(serializePage(project, entry, page, index, lang, ctx));
+  });
+  out.pages = pages;
   return out;
 }
 
@@ -170,15 +240,23 @@ export function serializeEntry(project, entry, lang, ctx = {}) {
 export function serializeBook(project, lang, { i18nKeys = false } = {}) {
   const book = project.book || {};
   const out = {};
-  out.name = i18nKeys ? bookNameKey(project) : getText(book, 'name', lang) || 'Guide Book';
-  out.landing_text = i18nKeys ? bookLandingKey(project) : getText(book, 'landingText', lang);
+  const keys = i18nKeys ? keyIndexOf(project) : null;
+  out.name = i18nKeys ? pickKey(keys, book, 'name', bookNameKey(project)) : getText(book, 'name', lang) || 'Guide Book';
+  out.landing_text = i18nKeys ? pickKey(keys, book, 'landingText', bookLandingKey(project)) : getText(book, 'landingText', lang);
   if (i18nKeys) {
-    const keyBase = langKeyBase(project);
     out.version = clean(book.version) || '0';
     if (clean(book.subtitle?.[FALLBACK_LANG]) || Object.values(book.subtitle || {}).some((v) => String(v || '').trim())) {
-      out.subtitle = `${keyBase}.subtitle`;
+      out.subtitle = pickKey(keys, book, 'subtitle', `${langKeyBase(project)}.subtitle`);
     }
   }
+
+  // 从 jar 导入时记下原 book.json 的字段集合：原来没写的字段只要没被改过，就继续不写，
+  // 免得导回 jar 时 book.json 里凭空多出一堆默认值。
+  const declared = Array.isArray(project.bookJsonKeys) ? new Set(project.bookJsonKeys) : null;
+  const untouched = (field, value) => Boolean(declared)
+    && !declared.has(field.json)
+    && field.key in BOOK_PRISTINE
+    && value === BOOK_PRISTINE[field.key];
 
   for (const field of ALL_BOOK_FIELDS) {
     const jsonKey = field.json;
@@ -191,16 +269,24 @@ export function serializeBook(project, lang, { i18nKeys = false } = {}) {
     if (field.type === 'bool') {
       const fallback = field.default ?? false;
       const raw = book[field.key];
-      out[jsonKey] = raw === undefined || raw === null ? fallback : Boolean(raw);
+      const value = raw === undefined || raw === null ? fallback : Boolean(raw);
+      if (untouched(field, Boolean(raw))) continue;
+      out[jsonKey] = value;
       continue;
     }
     if (field.type === 'int' || field.type === 'float') {
       const raw = book[field.key];
-      if (raw !== undefined && raw !== null && raw !== '') out[jsonKey] = Number(raw);
+      if (raw !== undefined && raw !== null && raw !== '') {
+        if (untouched(field, raw)) continue;
+        out[jsonKey] = Number(raw);
+      }
       continue;
     }
     const value = clean(book[field.key]);
-    if (value) out[jsonKey] = value;
+    if (value) {
+      if (untouched(field, value)) continue;
+      out[jsonKey] = value;
+    }
   }
 
   // Patchouli refuses to load a book from data/ without this flag.
@@ -215,27 +301,32 @@ export function serializeBook(project, lang, { i18nKeys = false } = {}) {
 /** Every localized text in the project, with the lang key used in i18n mode. */
 export function* langKeySlots(project) {
   const base = langKeyBase(project);
-  yield { key: bookNameKey(project), holder: project.book, field: 'name', label: '书名' };
-  yield { key: bookLandingKey(project), holder: project.book, field: 'landingText', label: '首页文本' };
+  const slot = (slotId, holder, field, fallbackKey, label) =>
+    ({ slotId, key: langKeyFor(project, slotId, fallbackKey), holder, field, label });
+
+  yield slot('book.name', project.book, 'name', bookNameKey(project), '书名');
+  yield slot('book.landing_text', project.book, 'landingText', bookLandingKey(project), '首页文本');
   const subtitle = project.book?.subtitle;
   if (subtitle && Object.values(subtitle).some((v) => String(v || '').trim())) {
-    yield { key: `${base}.subtitle`, holder: project.book, field: 'subtitle', label: '副标题' };
+    yield slot('book.subtitle', project.book, 'subtitle', `${base}.subtitle`, '副标题');
   }
   for (const category of project.categories) {
-    yield { key: `${base}.category.${category.id}.name`, holder: category.data, field: 'name', label: `分类 ${category.id} 名称` };
-    yield { key: `${base}.category.${category.id}.description`, holder: category.data, field: 'description', label: `分类 ${category.id} 描述` };
+    yield slot(`category.${category.id}.name`, category.data, 'name', `${base}.category.${category.id}.name`, `分类 ${category.id} 名称`);
+    yield slot(`category.${category.id}.description`, category.data, 'description', `${base}.category.${category.id}.description`, `分类 ${category.id} 描述`);
   }
   for (const entry of project.entries) {
-    yield { key: `${base}.entry.${entry.id}.name`, holder: entry.data, field: 'name', label: `条目 ${entry.id} 名称` };
+    yield slot(`entry.${entry.id}.name`, entry.data, 'name', `${base}.entry.${entry.id}.name`, `条目 ${entry.id} 名称`);
     for (const [index, page] of (entry.pages || []).entries()) {
       for (const field of pageFieldsOf(page.type)) {
         if (!field.i18n) continue;
-        yield {
-          key: `${base}.entry.${entry.id}.page${index + 1}.${field.json || field.key}`,
-          holder: page.data,
-          field: field.key,
-          label: `条目 ${entry.id} 第 ${index + 1} 页「${field.label}」`,
-        };
+        const jsonKey = field.json || field.key;
+        yield slot(
+          `entry.${entry.id}.page${index + 1}.${jsonKey}`,
+          page.data,
+          field.key,
+          `${base}.entry.${entry.id}.page${index + 1}.${jsonKey}`,
+          `条目 ${entry.id} 第 ${index + 1} 页「${field.label}」`,
+        );
       }
     }
   }
@@ -244,7 +335,12 @@ export function* langKeySlots(project) {
 export function buildLangFile(project, lang) {
   const out = {};
   for (const slot of langKeySlots(project)) {
-    out[slot.key] = getText(slot.holder, slot.field, lang);
+    // 只写这个语言自己的文本：缺翻译时让游戏按 key 回退到 en_us，
+    // 不要把我们回退出来的英文写进别的语言文件（那样会把英文钉死）。
+    const own = slot.holder?.[slot.field];
+    const text = typeof own === 'string' ? own : own && typeof own === 'object' ? own[lang] : '';
+    if (!String(text ?? '').trim()) continue;
+    out[slot.key] = text;
   }
   return out;
 }
@@ -266,7 +362,7 @@ export function entryHasText(entry, lang) {
 export function serializeContent(project, { langs = null } = {}) {
   const i18nKeys = project.localization === 'keys' || Boolean(project.book?.i18n);
   const bookRoot = `assets/${project.modid}/patchouli_books/${project.bookId}`;
-  const ctx = { i18nKeys };
+  const ctx = { i18nKeys, keys: i18nKeys ? keyIndexOf(project) : null };
   const files = [];
   const skippedLangs = [];
 

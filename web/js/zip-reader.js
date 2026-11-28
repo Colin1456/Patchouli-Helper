@@ -28,6 +28,9 @@ export function listZipEntries(bytes) {
     if (u32(view, offset) !== 0x02014b50) throw new Error('zip 中央目录已损坏');
     const flags = u16(view, offset + 8);
     const method = u16(view, offset + 10);
+    const time = u16(view, offset + 12);
+    const date = u16(view, offset + 14);
+    const crc = u32(view, offset + 16);
     const compressedSize = u32(view, offset + 20);
     const size = u32(view, offset + 24);
     const nameLen = u16(view, offset + 28);
@@ -36,7 +39,7 @@ export function listZipEntries(bytes) {
     const localOffset = u32(view, offset + 42);
     const name = utf8.decode(bytes.subarray(offset + 46, offset + 46 + nameLen));
 
-    entries.push({ name, method, compressedSize, size, localOffset, flags });
+    entries.push({ name, method, time, date, crc, compressedSize, size, localOffset, flags });
     offset += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -62,6 +65,19 @@ export async function readZipEntry(bytes, entry) {
   if (entry.method === 0) return raw; // stored
   if (entry.method === 8) return inflateRaw(raw); // deflate
   throw new Error(`不支持的压缩方式 ${entry.method}：${entry.name}`);
+}
+
+/**
+ * 只取条目里「已压缩的原始字节」，不解压。
+ * 合并导出时用它把无关条目原样搬进新包（不必重新压缩，字节级一致）。
+ */
+export function readZipEntryRaw(bytes, entry) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (u32(view, entry.localOffset) !== 0x04034b50) throw new Error(`条目已损坏：${entry.name}`);
+  const nameLen = u16(view, entry.localOffset + 26);
+  const extraLen = u16(view, entry.localOffset + 28);
+  const start = entry.localOffset + 30 + nameLen + extraLen;
+  return bytes.subarray(start, start + entry.compressedSize);
 }
 
 /**

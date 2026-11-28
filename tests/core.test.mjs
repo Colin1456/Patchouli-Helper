@@ -247,3 +247,200 @@ test('多语言导入：zh_cn 的页面文本不会被 en_us 覆盖', () => {
   assert.equal(JSON.parse(zhEntry.data).pages[0].text, '中文正文');
   assert.equal(JSON.parse(enEntry.data).pages[0].text, 'English body');
 });
+
+test('导回 jar：只替换书籍文件，其余字节原样保留', async () => {
+  const { listZipEntries, readZipEntry } = await import('../web/js/zip-reader.js');
+  const { buildPatchedJar, describePatch } = await import('../web/js/jar-merge.js');
+
+  const bookJson = JSON.stringify({ name: 'Jar Book', landing_text: 'hi', use_resource_pack: true }, null, 2);
+  const catJson = JSON.stringify({ name: 'Basics', description: 'd', icon: 'minecraft:book' }, null, 2);
+  const entryJson = JSON.stringify(
+    { name: 'Intro', icon: 'minecraft:paper', category: 'jarmod:basics', pages: [{ type: 'patchouli:text', text: 'hello jar' }] },
+    null,
+    2,
+  );
+  const staleJson = JSON.stringify({ name: 'Stale', icon: 'minecraft:paper', category: 'jarmod:basics', pages: [] }, null, 2);
+  const templateJson = JSON.stringify({ name: 'tpl', page: { type: 'patchouli:text', text: 'x' } }, null, 2);
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 9, 9, 9]);
+  const classBytes = new Uint8Array([0xca, 0xfe, 0xba, 0xbe, 1, 2, 3]);
+
+  const jar = await buildZip([
+    { path: 'META-INF/mods.toml', data: 'modLoader="javafml"' },
+    { path: 'com/example/JarMod.class', data: classBytes },
+    { path: 'data/jarmod/patchouli_books/guide/book.json', data: bookJson },
+    { path: 'assets/jarmod/patchouli_books/guide/en_us/categories/basics.json', data: catJson },
+    { path: 'assets/jarmod/patchouli_books/guide/en_us/entries/basics/intro.json', data: entryJson },
+    { path: 'assets/jarmod/patchouli_books/guide/en_us/entries/basics/stale.json', data: staleJson },
+    { path: 'assets/jarmod/patchouli_books/guide/templates/tpl.json', data: templateJson },
+    { path: 'assets/jarmod/textures/gui/entries/pic.png', data: png },
+  ]);
+
+  // 导入 → 改书名、删掉 stale 条目
+  const { readZip } = await import('../web/js/zip-reader.js');
+  const fileMap = await readZip(jar);
+  const files = [...fileMap.entries()]
+    .filter(([path]) => /\.json$/.test(path))
+    .map(([path, data]) => ({ path, data: new TextDecoder().decode(data) }));
+  const { project } = importBookFiles(files);
+  project.book.name = { en_us: 'Renamed Book' };
+  project.entries = project.entries.filter((entry) => entry.id !== 'basics/stale');
+
+  const generated = buildExport(project, { mode: 'mod' }).files;
+  const { bytes, fileName, stats } = await buildPatchedJar({
+    sourceBytes: jar,
+    sourceName: 'jarmod-1.0.jar',
+    project,
+    generatedFiles: generated,
+  });
+
+  assert.equal(fileName, 'jarmod-1.0-patched.jar');
+  assert.ok(stats.kept >= 4, `无关文件应原样保留，实际 ${stats.kept}`);
+  assert.ok(stats.removed >= 1, '删掉的条目文件应被移除');
+
+  const out = await readZip(bytes);
+  // 1) 二进制与 mod 元数据一字不差
+  assert.deepEqual([...out.get('com/example/JarMod.class')], [...classBytes]);
+  assert.equal(new TextDecoder().decode(out.get('META-INF/mods.toml')), 'modLoader="javafml"');
+  // 2) 贴图与 templates 目录保留
+  assert.ok(out.has('assets/jarmod/textures/gui/entries/pic.png'));
+  assert.ok(out.has('assets/jarmod/patchouli_books/guide/templates/tpl.json'));
+  // 3) 书名已改，stale 已删
+  const book = JSON.parse(new TextDecoder().decode(out.get('data/jarmod/patchouli_books/guide/book.json')));
+  assert.equal(book.name, 'Renamed Book');
+  assert.ok(!out.has('assets/jarmod/patchouli_books/guide/en_us/entries/basics/stale.json'));
+  assert.ok(out.has('assets/jarmod/patchouli_books/guide/en_us/entries/basics/intro.json'));
+  // 4) 条目数没有重复堆叠
+  const names = [...out.keys()];
+  assert.equal(names.length, new Set(names).size);
+  assert.ok(describePatch(stats).length >= 3);
+});
+
+test('导回 jar：i18n 模式只合并本书的 lang key', async () => {
+  const { readZip } = await import('../web/js/zip-reader.js');
+  const { buildPatchedJar } = await import('../web/js/jar-merge.js');
+
+  const jar = await buildZip([
+    {
+      path: 'data/jarmod/patchouli_books/guide/book.json',
+      data: JSON.stringify({ name: 'x', i18n: true, use_resource_pack: true }, null, 2),
+    },
+    {
+      path: 'assets/jarmod/lang/en_us.json',
+      data: JSON.stringify(
+        { 'jarmod.patchouli.guide.name': 'Old', 'jarmod.other.key': 'keep me' },
+        null,
+        2,
+      ),
+    },
+  ]);
+
+  const project = createProject({ modid: 'jarmod', bookId: 'guide' });
+  project.localization = 'keys';
+  const generated = buildExport(project, { mode: 'mod' }).files;
+  const langFile = generated.find((file) => file.path === 'assets/jarmod/lang/en_us.json');
+  assert.ok(langFile, 'i18n 模式应生成 lang 文件');
+
+  const { bytes, stats } = await buildPatchedJar({
+    sourceBytes: jar,
+    sourceName: 'jarmod.jar',
+    project,
+    generatedFiles: generated,
+  });
+  assert.equal(stats.mergedLang, 1);
+
+  const out = await readZip(bytes);
+  const merged = JSON.parse(new TextDecoder().decode(out.get('assets/jarmod/lang/en_us.json')));
+  assert.equal(merged['jarmod.other.key'], 'keep me', '别的 mod 的 key 必须保留');
+  assert.ok(!Object.keys(merged).some((k) => k === 'jarmod.patchouli.guide.name' && merged[k] === 'Old'), '旧 key 应被替换');
+});
+
+test('i18n 书：正文从 lang 文件还原，导出沿用原 key（往返几乎零差异）', () => {
+  const book = {
+    name: 'patchouli.kmod.book.name',
+    landing_text: 'patchouli.kmod.book.landing_text',
+    i18n: true,
+    use_resource_pack: true,
+  };
+  const entry = {
+    name: 'patchouli.kmod.book.entries.a.name',
+    icon: 'minecraft:paper',
+    category: 'kmod:basics',
+    pages: [{ type: 'spotlight', item: 'minecraft:apple', text: 'patchouli.kmod.book.entries.a.pages.0.text' }],
+  };
+  const files = [
+    { path: 'data/kmod/patchouli_books/guide/book.json', data: JSON.stringify(book) },
+    { path: 'assets/kmod/patchouli_books/guide/en_us/categories/basics.json', data: JSON.stringify({ name: 'patchouli.kmod.book.categories.basics.name', description: 'patchouli.kmod.book.categories.basics.description', icon: 'minecraft:book' }) },
+    { path: 'assets/kmod/patchouli_books/guide/en_us/entries/a.json', data: JSON.stringify(entry) },
+    {
+      path: 'assets/kmod/lang/en_us.json',
+      data: JSON.stringify({
+        'patchouli.kmod.book.name': 'Key Book',
+        'patchouli.kmod.book.landing_text': 'Welcome',
+        'patchouli.kmod.book.entries.a.name': 'Apple',
+        'patchouli.kmod.book.entries.a.pages.0.text': 'An apple a day.',
+        'patchouli.kmod.book.categories.basics.name': 'Basics',
+        'patchouli.kmod.book.categories.basics.description': 'All the basics',
+      }),
+    },
+    {
+      path: 'assets/kmod/lang/zh_cn.json',
+      data: JSON.stringify({
+        'patchouli.kmod.book.name': '钥匙书',
+        'patchouli.kmod.book.entries.a.name': '苹果',
+        'patchouli.kmod.book.entries.a.pages.0.text': '一天一苹果。',
+      }),
+    },
+  ];
+
+  const { project, warnings } = importBookFiles(files);
+  assert.equal(project.localization, 'keys', '识别出 i18n 书');
+  assert.ok(warnings.some((w) => w.includes('还原')), '提示已还原正文');
+  assert.equal(getText(project.book, 'name', 'en_us'), 'Key Book', '书名从 lang 还原');
+  const page = project.entries[0].pages[0];
+  assert.equal(getText(page.data, 'text', 'en_us'), 'An apple a day.');
+  assert.equal(getText(page.data, 'text', 'zh_cn'), '一天一苹果。', '中文译文也填进来了');
+  assert.ok(project.languages.includes('zh_cn'), '语言开关里有 zh_cn');
+  assert.equal(project.langKeys['entry.a.page1.text'], 'patchouli.kmod.book.entries.a.pages.0.text', '记住原 key');
+
+  const plan = buildExport(project, { mode: 'mod' });
+  const outEntry = JSON.parse(plan.files.find((f) => f.path.endsWith('/en_us/entries/a.json')).data);
+  assert.equal(outEntry.pages[0].type, 'spotlight', '页型保持原样写法');
+  assert.equal(outEntry.name, 'patchouli.kmod.book.entries.a.name', '条目名沿用原 key');
+  assert.equal(outEntry.pages[0].text, 'patchouli.kmod.book.entries.a.pages.0.text', '页面文本沿用原 key');
+
+  const en = JSON.parse(plan.files.find((f) => f.path === 'assets/kmod/lang/en_us.json').data);
+  assert.equal(en['patchouli.kmod.book.entries.a.pages.0.text'], 'An apple a day.');
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(JSON.parse(files[3].data)).sort(), 'en_us 不多不少');
+
+  const zh = JSON.parse(plan.files.find((f) => f.path === 'assets/kmod/lang/zh_cn.json').data);
+  assert.equal(zh['patchouli.kmod.book.entries.a.pages.0.text'], '一天一苹果。');
+  assert.ok(!('patchouli.kmod.book.landing_text' in zh), '缺译文不要塞英文');
+});
+
+test('模板页与未建模字段：原样保留，不丢 recipe_id', () => {
+  const files = [
+    { path: 'data/tmod/patchouli_books/guide/book.json', data: JSON.stringify({ name: 'T', use_resource_pack: true }) },
+    { path: 'assets/tmod/patchouli_books/guide/en_us/categories/basics.json', data: JSON.stringify({ name: 'B', description: 'd', icon: 'minecraft:book' }) },
+    {
+      path: 'assets/tmod/patchouli_books/guide/en_us/entries/a.json',
+      data: JSON.stringify({
+        name: 'A',
+        icon: 'minecraft:paper',
+        category: 'tmod:basics',
+        pages: [
+          { type: 'altar_recipe', recipe_id: 'tmod:altar/x', recipe: 'tmod:r' },
+          { type: 'entity', entity: 'minecraft:pig', offset: 0.125, scale: 1, default_rotation: -45 },
+        ],
+      }),
+    },
+  ];
+  const { project, warnings } = importBookFiles(files);
+  assert.ok(warnings.some((w) => w.includes('altar_recipe')), '模板页有提示');
+  const plan = buildExport(project, { mode: 'mod' });
+  const pages = JSON.parse(plan.files.find((f) => f.path.endsWith('/en_us/entries/a.json')).data).pages;
+  assert.equal(pages[0].recipe_id, 'tmod:altar/x', '模板页字段原样保留');
+  assert.equal(pages[0].recipe, 'tmod:r');
+  assert.equal(pages[0].type, 'altar_recipe');
+  assert.equal(pages[1].offset, 0.125);
+  assert.ok(!('scale' in pages[1]) && !('default_rotation' in pages[1]), '等于默认值的字段不写进 jar');
+});

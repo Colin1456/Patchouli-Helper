@@ -1,7 +1,7 @@
 // Imports an existing Patchouli book (mod resources / resource pack folder) back
 // into the editor model. Works on a flat list of {path, data} text files.
 
-import { createProject, newCategory, newEntry, newPage, getText } from './model.js';
+import { createProject, newCategory, newEntry, newPage, getText, textSlots } from './model.js';
 import { BOOK_FIELDS, CATEGORY_FIELDS, ENTRY_FIELDS, pageFieldsOf, PAGE_TYPES } from './schema.js';
 
 const uniq = (list) => [...new Set(list)];
@@ -91,6 +91,18 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
   project.languages = ['en_us'];
 
   const bookRoot = book.root.endsWith('/') ? book.root : `${book.root}/`;
+
+  // i18n（lang key）模式的书：正文里存的是 lang key，真文本在 assets/<modid>/lang/<lang>.json。
+  // 不解析回来，编辑器里看到的会是一串 key，导出时还会把 key 当正文写回去，书就废了。
+  const langTables = new Map();
+  for (const file of files) {
+    const path = file.path.replace(/\\/g, '/');
+    const match = path.match(/^assets\/([^/]+)\/lang\/([a-z0-9_.-]+)\.json$/i);
+    if (!match || match[1] !== book.modid) continue;
+    const table = jsonParse(file.data, path, warnings);
+    if (table && typeof table === 'object') langTables.set(match[2].toLowerCase(), table);
+  }
+
   const rel = (path) => path.replace(/\\/g, '/').replace(bookRoot, '');
 
   // --- languages -----------------------------------------------------------
@@ -112,17 +124,17 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
   if (book.bookFile) {
     bookJson = jsonParse(book.bookFile.data, book.bookFile.path, warnings);
   }
+  const i18nBook = Boolean(bookJson && bookJson.i18n === true);
+  if (i18nBook) project.localization = 'keys';
   if (bookJson) {
     applyFields(project.book, bookJson, [...BOOK_FIELDS.identity, ...BOOK_FIELDS.appearance, ...BOOK_FIELDS.behaviour], project.primaryLanguage);
     // name/landing_text are plain strings in book.json
     if (typeof bookJson.name === 'string') project.book.name = { [project.primaryLanguage]: bookJson.name };
     if (typeof bookJson.landing_text === 'string') project.book.landingText = { [project.primaryLanguage]: bookJson.landing_text };
+    project.bookJsonKeys = Object.keys(bookJson);
+    project.bookExtra = unknownFields(project.book, bookJson, [...BOOK_FIELDS.identity, ...BOOK_FIELDS.appearance, ...BOOK_FIELDS.behaviour]);
     if (Array.isArray(Object.entries(bookJson.macros || {}))) {
       project.macros = Object.entries(bookJson.macros || {}).map(([key, value]) => ({ key, value: String(value) }));
-    }
-    if (bookJson.i18n === true) {
-      project.localization = 'keys';
-      warnings.push('原书开启了 i18n（lang key）模式，导入后正文会被当作普通文本，建议手动核对。');
     }
     if (bookJson.use_resource_pack === false) {
       warnings.push('原书 use_resource_pack 为 false（旧版格式），已自动改为 true。');
@@ -156,6 +168,10 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
         categoryMap.set(idPath, category);
       }
       applyFields(categoryMap.get(idPath).data, data, CATEGORY_FIELDS, lang);
+      if (lang === project.primaryLanguage) {
+        const extra = unknownFields(categoryMap.get(idPath).data, data, CATEGORY_FIELDS);
+        if (Object.keys(extra).length) categoryMap.get(idPath).extra = extra;
+      }
     } else {
       if (!entryMap.has(idPath)) {
         const entry = newEntry(idPath, '');
@@ -165,6 +181,10 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
       }
       const entry = entryMap.get(idPath);
       applyFields(entry.data, data, ENTRY_FIELDS, lang);
+      if (lang === project.primaryLanguage) {
+        const extra = unknownFields(entry.data, data, ENTRY_FIELDS);
+        if (Object.keys(extra).length) entry.extra = extra;
+      }
       const categoryId = String(data.category || '').split(':').pop();
       if (categoryId) entry.category = categoryId;
       if (Array.isArray(data.pages)) {
@@ -196,6 +216,13 @@ export function importBookFiles(files, { profileId = 'forge-1.20.1' } = {}) {
       base64: file.base64 ? file.data : null,
       source: path,
     });
+  }
+
+  // i18n 书：正文里存的是 lang key，用 lang 表把 key 换成真文本，并把其他语言的译文一起填进来
+  if (i18nBook) {
+    const filled = resolveLangKeys(project, langTables, warnings);
+    if (filled) warnings.push(`原书开启了 i18n（lang key）模式：已用 lang 文件还原 ${filled} 处正文，导出时会重新生成 keys。`);
+    else warnings.push('原书开启了 i18n（lang key）模式，但没找到对应 lang 文件，正文现在还是 key。');
   }
 
   if (!project.categories.length) {
@@ -243,12 +270,28 @@ function mergePages(entry, rawPages, lang, warnings) {
   });
 }
 
+/** book.json / 分类 / 条目里我们没建模的字段，原样收着，导出时写回去。 */
+function unknownFields(holder, object, fields) {
+  const known = new Set();
+  for (const field of fields) known.add(field.json || field.key);
+  const dataKeys = new Set(Object.keys(holder || {}));
+  const extra = {};
+  for (const [key, value] of Object.entries(object || {})) {
+    if (key === 'type' || known.has(key)) continue;
+    if (dataKeys.has(key)) continue; // 就是 holder 上的同名数据字段，别重复收
+    extra[key] = value;
+  }
+  return extra;
+}
+
 function importPage(rawPage, lang, warnings) {
   if (typeof rawPage === 'string') {
     return newPage('patchouli:text', { text: { [lang]: rawPage } });
   }
   const type = String(rawPage.type || 'patchouli:text').includes(':') ? rawPage.type : `patchouli:${rawPage.type}`;
   const page = newPage(type, {});
+  // 原书可能写成无命名空间的 'spotlight'（Patchouli 会自动补 patchouli:），导出时照原样写回
+  if (typeof rawPage.type === 'string' && rawPage.type !== type) page.rawType = rawPage.type;
   const fields = pageFieldsOf(type);
   for (const field of fields) {
     const jsonKey = field.json || field.key;
@@ -260,9 +303,62 @@ function importPage(rawPage, lang, warnings) {
     }
     page.data[field.key] = value;
   }
+  // 认不出的字段（模板页自己的字段、或内置页型里我们没建模的字段）原样留着，导出时写回去
+  const consumed = new Set(fields.map((field) => field.json || field.key));
+  const extra = {};
+  for (const [key, value] of Object.entries(rawPage)) {
+    if (key === 'type' || consumed.has(key)) continue;
+    extra[key] = value;
+  }
+  if (Object.keys(extra).length) page.extra = extra;
   if (!PAGE_TYPES[type]) {
-    warnings.push(`页型 ${type} 不是内置页型（可能是模板页），只保留了基础字段。`);
-    page.templateRaw = rawPage;
+    warnings.push(`页型 ${type} 不是内置页型（可能是模板页）：字段已原样保留，只是不能可视化编辑。`);
   }
   return page;
+}
+
+/**
+ * i18n 书的 key → 正文还原。
+ *
+ * Patchouli 的 i18n 模式把正文替换成 lang key（如 patchouli.<modid>.book.entries.a.name），
+ * 真文本在 assets/<modid>/lang/<lang>.json。这里逐个文本槽位查表：
+ * 命中的槽位把每种语言都填上，顺带把语言开关里缺的语言补进来。
+ */
+function resolveLangKeys(project, langTables, warnings) {
+  if (!langTables.size) return 0;
+  const primary = project.primaryLanguage || 'en_us';
+  const languages = [...langTables.keys()];
+  let filled = 0;
+  const hitLangs = new Set();
+
+  for (const { holder, key, slotId } of textSlots(project)) {
+    const raw = holder[key];
+    if (!raw || typeof raw !== 'object') continue;
+    const candidate = raw[primary] ?? Object.values(raw).find((v) => typeof v === 'string' && v);
+    if (typeof candidate !== 'string') continue;
+
+    let matched = false;
+    const next = { ...raw };
+    for (const lang of languages) {
+      const text = langTables.get(lang)?.[candidate];
+      if (typeof text !== 'string' || !text.trim()) continue;
+      next[lang] = text;
+      matched = true;
+      hitLangs.add(lang);
+    }
+    if (!matched) continue;
+    holder[key] = next;
+    // 记住原来的 key：导出时照原样写回，避免整本 lang 改名
+    if (slotId) {
+      project.langKeys = project.langKeys || {};
+      project.langKeys[slotId] = candidate;
+    }
+    filled += 1;
+  }
+
+  if (filled) {
+    for (const lang of hitLangs) if (!project.languages.includes(lang)) project.languages.push(lang);
+    project.languages.sort((a, b) => (a === 'en_us' ? -1 : b === 'en_us' ? 1 : 0));
+  }
+  return filled;
 }

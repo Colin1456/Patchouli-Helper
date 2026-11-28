@@ -28,7 +28,8 @@ import { validateProject, countBySeverity } from './validate.js';
 import { buildZip } from './zip.js';
 import * as io from './io.js';
 import { importBookFiles } from './import.js';
-import { listZipEntries, readZipEntry, findBooks } from './zip-reader.js';
+import { listZipEntries, readZipEntry, readZip, readZipEntryRaw, findBooks } from './zip-reader.js';
+import { buildPatchedJar, describePatch, jarHasBook } from './jar-merge.js';
 import { LANGUAGE_OPTIONS, LOADER_PROFILES, PROFILE_IDS, getProfile, shortLang } from './profiles.js';
 import { PAGE_TYPE_KEYS } from './schema.js';
 import { renderTree } from './ui/tree.js';
@@ -38,6 +39,12 @@ import { toast, modal, confirmModal, promptModal, problemsModal, filesModal } fr
 import { deepClone } from './util.js';
 
 const AUTOSAVE_KEY = 'patchouli-helper:project';
+
+/**
+ * 最近一次「从 jar 导入」的原始字节，用于「导出回 jar」时把无关内容原样搬回去。
+ * 只放在内存里（jar 动辄几十 MB，不进 localStorage）；刷新页面后需要重新选择原 jar。
+ */
+let jarSource = null; // { name, bytes, modid, bookId }
 
 const $ = (id) => document.getElementById(id);
 
@@ -212,6 +219,19 @@ function renderChrome() {
   const viewportEl = $('status-viewport');
   if (viewportEl) viewportEl.textContent = `${Math.round(window.innerWidth)}×${Math.round(window.innerHeight)}`;
   $('brand-sub').textContent = project.meta?.name || '帕秋莉手册可视化编辑器';
+
+  // 「导回 jar」入口状态：只有关联了同一本书的 jar 才能合并
+  const jarBtn = $('export-jar-btn');
+  const jarHint = $('jar-source-hint');
+  if (jarBtn && jarHint) {
+    const bound = jarSource && jarSource.modid === project.modid && jarSource.bookId === project.bookId;
+    jarBtn.classList.toggle('muted', !bound);
+    jarHint.textContent = bound
+      ? `合并目标：${jarSource.name}`
+      : jarSource
+        ? '关联的 jar 不是这本书，导出时会要求重选'
+        : '未关联 jar，导出时会要求先选择原 jar';
+  }
 }
 
 /**
@@ -531,6 +551,69 @@ async function exportResourcePackZip() {
   toast('已下载资源包、数据包与安装说明', 'ok', 4200);
 }
 
+/** 合并导出回 jar：只替换这本书的文件，其余内容原样搬回去。 */
+async function exportBackToJar() {
+  const project = store.state.project;
+
+  // 没有关联 jar（新工程 / 刷新过页面）→ 让用户选一次原始 jar
+  if (!jarSource || jarSource.modid !== project.modid || jarSource.bookId !== project.bookId) {
+    const ok = await confirmModal({
+      title: '导出回 jar',
+      message: h('div', {},
+        h('p', {}, `需要先选择这本书原本所在的 jar，才能把改动合并回去。`),
+        h('p', { class: 'faint' }, `目标：${project.modid}:${project.bookId}`),
+      ),
+      confirmText: '选择 jar…',
+    });
+    if (!ok) return;
+
+    const file = await io.pickBrowserFile({ accept: '.jar,.zip' });
+    if (!file) return;
+    let bytes;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch (error) {
+      toast(`读取失败：${error.message || error}`, 'err', 5000);
+      return;
+    }
+    let matched = false;
+    try {
+      matched = jarHasBook(bytes, project.modid, project.bookId);
+    } catch (error) {
+      toast(`不是有效的 jar / zip：${error.message || error}`, 'err', 5000);
+      return;
+    }
+    if (!matched) {
+      toast(`这个包里没有 ${project.modid}:${project.bookId}，换一个 jar 试试`, 'err', 5200);
+      return;
+    }
+    jarSource = { name: file.name, bytes, modid: project.modid, bookId: project.bookId };
+  }
+
+  const generated = buildExport(project, { mode: 'mod' }).files;
+  let result;
+  try {
+    result = await buildPatchedJar({
+      sourceBytes: jarSource.bytes,
+      sourceName: jarSource.name,
+      project,
+      generatedFiles: generated,
+    });
+  } catch (error) {
+    toast(`合并失败：${error.message || error}`, 'err', 6000);
+    return;
+  }
+
+  io.downloadBytes(result.bytes, result.fileName, 'application/java-archive');
+  const lines = describePatch(result.stats);
+  toast(`已导出 ${result.fileName}（${lines[0]}）`, 'ok', 5200);
+  filesModal({
+    title: '已合并导出 jar',
+    files: [{ path: result.fileName, data: lines.join('\n') + (result.warnings.length ? `\n\n⚠ ${result.warnings.join('\n⚠ ')}` : '') }],
+    note: '直接替换模组目录里原来的 jar 即可（如果 jar 带签名，签名会失效，自行重新签名或无签名加载）。',
+  });
+}
+
 async function exportWholeBookModal() {
   const project = store.state.project;
   const plan = buildExport(project, { mode: 'mod' });
@@ -618,7 +701,27 @@ async function importFromJar() {
     }
   }
 
-  await applyImportedFiles(files);
+  // i18n（lang key）模式的书：正文里存的是 key，真文本在 assets/<modid>/lang/<lang>.json，
+  // 一并读进来，导入时才能把 key 还原成正文
+  const langPrefix = `assets/${chosen.modid}/lang/`;
+  for (const entry of entries) {
+    if (entry.name.endsWith('/')) continue;
+    if (!entry.name.startsWith(langPrefix) || !/\.json$/i.test(entry.name)) continue;
+    if (files.some((file) => file.path === entry.name)) continue;
+    try {
+      const data = await readZipEntry(bytes, entry);
+      files.push({ path: entry.name, data: new TextDecoder('utf-8').decode(data) });
+    } catch (error) {
+      console.warn('[import-jar] 跳过 lang', entry.name, error);
+    }
+  }
+
+  const okImport = await applyImportedFiles(files);
+  if (okImport) {
+    jarSource = { name: file.name, bytes, modid: chosen.modid, bookId: chosen.bookId };
+    toast(`已关联 ${file.name}，改完可用「导出回 jar」合并`, 'info', 4200);
+    renderChrome();
+  }
 }
 
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -654,7 +757,7 @@ async function applyImportedFiles(files) {
   const { project, warnings } = importBookFiles(files, { profileId: store.state.project.profileId });
   if (!project) {
     toast(warnings[0] || '导入失败', 'err', 5000);
-    return;
+    return false;
   }
   const imageCount = (project.assets || []).length;
   const ok = await confirmModal({
@@ -668,9 +771,10 @@ async function applyImportedFiles(files) {
     ),
     confirmText: '导入',
   });
-  if (!ok) return;
+  if (!ok) return false;
   store.replaceProject(project);
   toast('导入完成', 'ok');
+  return true;
 }
 
 async function saveProject() {
@@ -816,6 +920,7 @@ document.addEventListener('click', (event) => {
     case 'export-resourcepack': exportResourcePackZip(); break;
     case 'export-json': exportCurrentJson(); break;
     case 'export-snapshot': exportWholeBookModal(); break;
+    case 'export-jar': exportBackToJar(); break;
     case 'add-category': {
       const project = store.state.project;
       let i = 1;
@@ -1032,11 +1137,12 @@ globalThis.__PATCHOULI_HELPER__ = {
   buildExport,
   buildLangFile,
   buildZip,
+  buildPatchedJar,
   getText,
   io,
   pageTypes: PAGE_TYPE_KEYS,
   newPage,
-  zipReader: { listZipEntries, readZipEntry, findBooks },
+  zipReader: { listZipEntries, readZipEntry, readZip, readZipEntryRaw, findBooks },
   importBookFiles,
   // 供诊断脚本 / 控制台使用
   langCoverage: () => langCoverage(store.state.project),

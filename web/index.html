@@ -43,6 +43,9 @@
           <div class="dropdown">
             <button class="btn primary" data-action="toggle-export">导出 ▾</button>
             <div class="dropdown-menu" id="export-menu">
+              <button data-action="export-jar" id="export-jar-btn">导回 jar（合并原模组）…</button>
+              <div class="menu-note" id="jar-source-hint">从 jar 导入后可合并导出</div>
+              <hr />
               <button data-action="export-resourcepack">资源包 zip（自动含数据包）…</button>
               <hr />
               <button data-action="export-json">导出当前页 JSON（复制）</button>

@@ -500,6 +500,12 @@ function renderPages(entry, ctx) {
         onChange: () => store.notifyEdit(),
       }),
     );
+    const extraKeys = page.extra && typeof page.extra === 'object' ? Object.keys(page.extra) : [];
+    if (extraKeys.length) {
+      const shown = extraKeys.slice(0, 6).join('、');
+      fields.appendChild(h('div', { class: 'help' },
+        `原样保留 ${extraKeys.length} 个字段：${shown}${extraKeys.length > 6 ? ' …' : ''}（导出时照原样写回，这里不可编辑）`));
+    }
     if (!info.fields.length && !PAGE_TYPES[page.type]) {
       fields.appendChild(h('div', { class: 'help' }, '这是一页模板页型，页面其它键会作为模板变量传入。'));
     }

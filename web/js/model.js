@@ -52,20 +52,20 @@ export function isTranslatedFor(raw, lang) {
 
 /** Lists every text holder of a project with a human readable path (for the validator). */
 export function* textSlots(project) {
-  yield { holder: project.book, key: 'name', label: '书名' };
-  yield { holder: project.book, key: 'landingText', label: '首页文本' };
+  yield { holder: project.book, key: 'name', slotId: 'book.name', label: '书名' };
+  yield { holder: project.book, key: 'landingText', slotId: 'book.landing_text', label: '首页文本' };
   for (const category of project.categories) {
-    yield { holder: category.data, key: 'name', label: `分类「${category.id}」名称` };
-    yield { holder: category.data, key: 'description', label: `分类「${category.id}」描述` };
+    yield { holder: category.data, key: 'name', slotId: `category.${category.id}.name`, label: `分类「${category.id}」名称` };
+    yield { holder: category.data, key: 'description', slotId: `category.${category.id}.description`, label: `分类「${category.id}」描述` };
   }
   for (const entry of project.entries) {
-    yield { holder: entry.data, key: 'name', label: `条目「${entry.id}」名称` };
+    yield { holder: entry.data, key: 'name', slotId: `entry.${entry.id}.name`, label: `条目「${entry.id}」名称` };
     for (const [index, page] of (entry.pages || []).entries()) {
       for (const [key, value] of Object.entries(page.data || {})) {
         if (key === 'title' || key === 'text' || key === 'name' || key === 'link_text') {
-          yield { holder: page.data, key, label: `条目「${entry.id}」第 ${index + 1} 页 ${key}` };
+          yield { holder: page.data, key, slotId: `entry.${entry.id}.page${index + 1}.${key}`, label: `条目「${entry.id}」第 ${index + 1} 页 ${key}` };
         } else if (isLangMap(value)) {
-          yield { holder: page.data, key, label: `条目「${entry.id}」第 ${index + 1} 页 ${key}` };
+          yield { holder: page.data, key, slotId: `entry.${entry.id}.page${index + 1}.${key}`, label: `条目「${entry.id}」第 ${index + 1} 页 ${key}` };
         }
       }
     }
@@ -168,7 +168,7 @@ export function newCategory(id, data = {}) {
       name: { en_us: 'New Category', zh_cn: '新分类' },
       description: { en_us: '', zh_cn: '' },
       icon: 'minecraft:book',
-      sortnum: 0,
+      sortnum: '',
       parent: '',
       flag: '',
       secret: false,
@@ -184,7 +184,7 @@ export function newEntry(id, categoryId, data = {}) {
     data: {
       name: { en_us: 'New Entry', zh_cn: '新条目' },
       icon: 'minecraft:paper',
-      sortnum: 0,
+      sortnum: '',
       advancement: '',
       turnin: '',
       secret: false,
@@ -298,11 +298,21 @@ export function normalizeProject(raw) {
     id: entry.id || uid('entry'),
     category: entry.category || project.categories[0]?.id || '',
     data: { ...newEntry('', '').data, ...(entry.data || {}) },
-    pages: Array.isArray(entry.pages) ? entry.pages.map((p) => ({ id: p.id || uid('page'), type: p.type || 'patchouli:text', data: p.data || {} })) : [],
+    ...(entry.extra && typeof entry.extra === 'object' ? { extra: entry.extra } : {}),
+    pages: Array.isArray(entry.pages)
+      ? entry.pages.map((p) => ({
+        id: p.id || uid('page'),
+        type: p.type || 'patchouli:text',
+        data: p.data || {},
+        ...(p.rawType ? { rawType: p.rawType } : {}),
+        ...(p.extra && typeof p.extra === 'object' ? { extra: p.extra } : {}),
+      }))
+      : [],
   }));
   project.categories = project.categories.map((category) => ({
     id: category.id || uid('category'),
     data: { ...newCategory('').data, ...(category.data || {}) },
+    ...(category.extra && typeof category.extra === 'object' ? { extra: category.extra } : {}),
   }));
   project.schemaVersion = SCHEMA_VERSION;
   return project;
