@@ -853,13 +853,25 @@ function problemsDialog() {
 /* ------------------------------------------------------------ 下拉菜单定位 */
 
 /**
+ * 菜单一旦被搬到 body 就不在 .dropdown 里了，dropdown.querySelector 会返回 null，
+ * 于是第二次点击打不开菜单。这里在打开时把引用记在 dropdown 上，后续都用它。
+ */
+function menuOf(dropdown) {
+  const cached = dropdown.__menu;
+  if (cached && cached.isConnected) return cached;
+  const menu = dropdown.querySelector('.dropdown-menu');
+  if (menu) dropdown.__menu = menu;
+  return menu || null;
+}
+
+/**
  * 顶栏有 overflow-x + backdrop-filter，二者都会把 position:fixed 的子元素
  * 拽回顶栏自己的坐标系（只露出半条菜单）。所以打开时把菜单搬到 body 下，
  * 变成真正的视口级浮层，再按触发按钮的位置摆好。
  */
 function openDropdown(dropdown) {
   const trigger = dropdown.querySelector('[data-action^="toggle-"]');
-  const menu = dropdown.querySelector('.dropdown-menu');
+  const menu = menuOf(dropdown);
   if (!trigger || !menu) return;
   if (menu.parentElement !== document.body) document.body.appendChild(menu);
   menu.__trigger = trigger;
@@ -890,7 +902,7 @@ document.addEventListener('click', (event) => {
   const origin = event.target instanceof Element ? event.target : null;
   const target = origin?.closest('[data-action]');
   if (!target) {
-    if (!origin?.closest('.dropdown')) closeDropdowns();
+    if (!origin?.closest('.dropdown') && !origin?.closest('.dropdown-menu')) closeDropdowns();
     return;
   }
   // menu entries close their dropdown once used
@@ -908,7 +920,7 @@ document.addEventListener('click', (event) => {
       const dropdown = target.closest('.dropdown');
       if (!dropdown) break;
       const trigger = dropdown.querySelector('[data-action^="toggle-"]');
-      const menu = dropdown.querySelector('.dropdown-menu');
+      const menu = menuOf(dropdown);
       const willOpen = !(menu && menu.classList.contains('open'));
       closeDropdowns();
       if (willOpen) {

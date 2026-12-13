@@ -7,7 +7,7 @@
 ```bash
 npm ci
 npm run build:html
-# → dist/Patchouli-Helper.html （约 155 KB）
+# → dist/Patchouli-Helper.html （约 177 KB）
 ```
 
 打包过程（`scripts/build-html.mjs`）：
@@ -34,8 +34,10 @@ npm run dev          # 本地 http://127.0.0.1:4173
 ## 校验
 
 ```bash
-npm test             # 12 项核心单测
+npm test             # 19 项核心单测
 npm run dev &        # 起服务器
 npm run ui:check     # 界面断言（http）
 npm run check:html   # 界面断言（file:// 单文件产物）
 ```
+
+> 上面几处数字（体积、单测数、断言数）以发布物实测为准：改完记得同时更新 README 与本文。

@@ -6,9 +6,15 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 
-const URL_TARGET = process.argv[2] || 'http://127.0.0.1:4173/';
+const RAW_TARGET = process.argv[2] || 'http://127.0.0.1:4173/';
+// 允许直接传本地文件路径（如 dist/Patchouli-Helper.html），省得手写机器相关的 file:// URL。
+const URL_TARGET = /^[a-z][a-z0-9+.-]*:\/\//i.test(RAW_TARGET)
+  ? RAW_TARGET
+  : pathToFileURL(resolve(RAW_TARGET)).href;
 const SHOT = process.argv[3] || 'ui-check.png';
 const PORT = 9333;
 
@@ -125,7 +131,6 @@ await sleep(2500);
 const checks = [];
 const check = (name, ok, detail = '') => {
   checks.push({ name, ok: Boolean(ok), detail });
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
 };
 
 /** evaluate + never throw: returns { ok, value, error } */
@@ -388,6 +393,42 @@ const menuClick = await evaluate(`(async () => {
   return { before, after, opened: Boolean(dialog) };
 })()`);
 check('菜单项可点击并关闭菜单', menuClick.before === 1 && menuClick.opened && menuClick.after === 0, JSON.stringify(menuClick));
+
+// 回归：菜单被 portal 到 body 后，关掉再点必须还能打开（曾出现第二次点击无反应）
+const reopen = await evaluate(`(async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const out = {};
+  for (const kind of ['export', 'import']) {
+    const trigger = document.querySelector('[data-action="toggle-' + kind + '"]');
+    const menu = document.getElementById(kind + '-menu');
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await wait(120);
+    const first = menu.classList.contains('open');
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await wait(80);
+    const closed = !menu.classList.contains('open');
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await wait(120);
+    const box = menu.getBoundingClientRect();
+    out[kind] = {
+      first,
+      closed,
+      reopened: menu.classList.contains('open'),
+      visible: box.width > 0 && box.height > 0,
+      inBody: menu.parentElement === document.body,
+    };
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await wait(60);
+  }
+  return out;
+})()`);
+check(
+  '下拉菜单关闭后可再次打开（导入 / 导出各一次）',
+  ['export', 'import'].every(
+    (k) => reopen[k].first && reopen[k].closed && reopen[k].reopened && reopen[k].visible && reopen[k].inBody,
+  ),
+  JSON.stringify(reopen),
+);
 
 // Jar 导入：菜单项 + 页面内 zip 解析（含 deflate 解压）
 const jarCheck = await evaluate(`(async () => {

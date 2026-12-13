@@ -6,7 +6,7 @@
 
 用图形界面写 Minecraft [Patchouli](https://github.com/VazkiiMods/Patchouli) 手册，不用手写 JSON。
 左边是书籍结构树（书 → 分类 → 条目 → 页面），中间是字段表单，右边是**实时书页预览**和 **JSON 预览**。
-写完一键导出成「资源包 zip + 数据包 zip」，直接丢进 `resourcepacks/` 和存档 `datapacks/` 就能在游戏里看到书。
+写完一键导出成「资源包 zip + 数据包 zip」，直接丢进 `resourcepacks/` 和存档 `datapacks/` 就能在游戏里看到书。不想让玩家多装一个资源包？也可以把改动直接合并回原模组 jar。
 
 支持 **Forge 1.20.1** 与 **NeoForge 1.21.1**（两版书籍 JSON 格式完全一致，只有 `pack_format` 不同）。
 
@@ -16,7 +16,7 @@
 
 ### 方式一：双击单文件（推荐）
 
-下载 [`dist/Patchouli-Helper.html`](dist/Patchouli-Helper.html)（约 155 KB），**双击用浏览器打开即可**。
+下载 [`dist/Patchouli-Helper.html`](dist/Patchouli-Helper.html)（约 177 KB），**双击用浏览器打开即可**。
 CSS / JS / 图标全部内联在这一个文件里，不需要安装、不需要 Node、断网也能用，换电脑只拷这一个文件。
 
 - 工程自动存在浏览器 `localStorage`；重要工程请用顶栏「保存」导出 `.phbook` 文件
@@ -48,7 +48,23 @@ npm run build:html   # → dist/Patchouli-Helper.html
 | 预览 | 拟真跨页书本：羊皮纸质感、封面配色、翻页；按可用高度自动缩放，两条分隔条可拖动调列宽（双击复位） |
 | 校验 | 缺字段、分类引用不存在、id 非法或含 `en_us`、图片路径没带 `textures/`、`campfire_cooking` 拼错、multiblock 二选一…… 点条目直接跳转 |
 | 导入 | **一键从 `.jar` / `.zip` 导入**（模组 jar、资源包、数据包都行，自动找 `patchouli_books`、多语言与图片一并还原）；也可选一个 `assets/` 或 `data/` 目录 |
-| 导出 | 资源包 zip（自动附带数据包 zip）、整书 JSON 查看、当前页 JSON 复制 |
+| 导出 | 资源包 zip（自动附带数据包 zip）、**导回原模组 jar**（只替换本书文件，其余字节原样保留）、整书 JSON 查看、当前页 JSON 复制 |
+
+### 改完直接导回 jar（v0.1.5 起）
+
+不想让玩家多装一个资源包，就把改动合并回原模组 jar：
+
+1. 顶栏「导入 → 从 .jar / .zip 导入（推荐）」打开模组 jar，编辑器会记下这本书的 `modid` 和 `bookId`；
+2. 照常编辑；
+3. 「导出 → 导回 jar（合并原模组）…」，得到 `原文件名-patched.jar`。
+
+合并规则：
+
+- 只替换这本书自己的文件 —— `book.json`、`<语言>/entries/*.json`、`<语言>/categories/*.json`；
+  i18n 模式的书只合并本书的 lang key，模组自带的其它翻译一个字都不动；
+- 同 jar 里其它文件（贴图、类文件、`templates/`、`macros`）原样搬回去，不重压缩、字节不变；
+- 没改过的文件保留原换行风格、key 顺序和结尾换行，往返逐字节一致；
+- 前提：当前工程的 `modid` + `bookId` 必须和 jar 里那本书一致 —— 改了就会提示重新导入。
 
 ### 为什么导出两个包
 
@@ -100,16 +116,17 @@ web/                 前端源码（无打包器，ES modules）
   index.html
   css/app.css
   js/  main.js  store.js  model.js  schema.js  serialize.js
-       validate.js  richtext.js  zip.js  zip-reader.js  io.js  import.js  profiles.js  util.js
-  js/ui/  tree.js  editor.js  fields.js  rte.js  preview.js  modals.js  rte
+       validate.js  richtext.js  zip.js  zip-reader.js  jar-merge.js  io.js  import.js  profiles.js  util.js
+  js/ui/  tree.js  editor.js  fields.js  rte.js  preview.js  modals.js
   assets/icon-128.png
 scripts/
   build-html.mjs     打包成单文件 HTML（esbuild + 内联）
   start-web.mjs      本地静态服务器
-  ui-check.mjs       无头浏览器 22 项界面断言（http:// 与 file:// 都支持）
+  ui-check.mjs       无头浏览器 38 项界面断言（http:// 与 file:// 都支持）
+  jar-merge-check.mjs  手工核对：合并前后 jar 条目逐字节对比
   debug-page.mjs     打开任意 URL，打印异常与 DOM 状态
-tests/core.test.mjs  12 项核心单测
-docs/                格式速查、构建说明、界面截图
+tests/core.test.mjs  19 项核心单测
+docs/                格式速查、构建说明、更新说明、界面截图
 dist/                单文件 HTML（发布物）
 ```
 
@@ -118,7 +135,7 @@ dist/                单文件 HTML（发布物）
 ## 开发与测试
 
 ```bash
-npm test             # 12 项单测：序列化 / pack_format / i18n 键 / 富文本 / 校验 / zip CRC / 导入回环
+npm test             # 19 项单测：序列化 / pack_format / i18n 键 / 富文本 / 校验 / zip CRC / 导入回环 / jar 合并字节保真
 npm run dev          # 起本地服务器
 npm run ui:check     # 对 http://127.0.0.1:4173 跑界面断言（需先 npm run dev）
 npm run build:html   # 打包单文件
@@ -139,6 +156,7 @@ npm run check:html   # 对打包后的 file:// 页面跑同一套断言
 | 导入目录里啥也没识别 | 选的是含 `assets/`（或 `data/`）的**上一级**目录；`book.json` 或 `entries/` 至少要有其一 |
 | 书在游戏里不显示 | `book.json` 必须在 `data/` 侧；`datapack` 要启用；`pack_format` 与该 MC 版本匹配（1.20.1 资源包 15 / 数据包 15，1.21.1 资源包 34 / 数据包 48） |
 | 翻译不生效 | 语言目录名必须小写；缺失时整份文件回退 en_us；id 里不能出现 `en_us` |
+| 「导回 jar」不可用或提示重新导入 | 必须先从那个 jar 导入过，且当前书的 `modid`、`bookId` 与 jar 内一致 |
 
 ---
 
@@ -146,4 +164,6 @@ npm run check:html   # 对打包后的 file:// 页面跑同一套断言
 
 - [docs/patchouli-format.md](docs/patchouli-format.md) —— 目录结构、book/category/entry 字段、16 种页型、富文本控制码、pack_format 对照
 - [docs/build.md](docs/build.md) —— 打包与发布说明
+- [docs/release-notes-v0.1.7.md](docs/release-notes-v0.1.7.md) —— 最近一次更新：修下拉菜单只能开一次、文档对齐
+- [docs/release-notes-v0.1.6.md](docs/release-notes-v0.1.6.md) —— 字节保真细节
 - [LICENSE](LICENSE) —— LGPL-2.1
